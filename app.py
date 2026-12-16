@@ -1,0 +1,317 @@
+import json
+import random
+import re
+import sqlite3
+from datetime import datetime
+
+import cv2
+import fitz  # pymupdf
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+from anthropic import Anthropic
+
+DB_FILE = "quiz.db"
+QUESTIONS_PER_UNIT = 10
+MODEL = "claude-sonnet-4-5"
+MAX_CHARS_PER_UNIT = 60000
+
+st.set_page_config(page_title="Book Quiz", page_icon="📝")
+ss = st.session_state
+
+
+# ---------------- Database ----------------
+def db():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS cache (
+            book_key TEXT,
+            unit TEXT,
+            data TEXT,
+            PRIMARY KEY (book_key, unit)
+        );
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student TEXT,
+            book_key TEXT,
+            units TEXT,
+            correct INTEGER,
+            wrong INTEGER,
+            total INTEGER,
+            taken_at TEXT
+        );
+        """)
+
+
+init_db()
+
+
+# ---------------- PDF helpers ----------------
+def book_key_from(source_name: str, pdf_bytes: bytes) -> str:
+    import hashlib
+    return hashlib.md5(pdf_bytes[:200000]).hexdigest()[:12]
+
+
+def open_pdf(pdf_bytes: bytes):
+    return fitz.open(stream=pdf_bytes, filetype="pdf")
+
+
+def find_units(doc):
+    """Table of contents-இல் இருந்து யூனிட்களைக் கண்டுபிடிக்கும்.
+    புத்தகத்தில் bookmarks இருந்தால் அதை பயன்படுத்தும்.
+    இல்லையெனில் 'Unit 1', 'Chapter 2' போன்ற தலைப்புகளைத் தேடும்.
+    முடிவு: [(பெயர், தொடக்க பக்கம், முடிவு பக்கம்), ...]
+    """
+    n = doc.page_count
+    toc = doc.get_toc()
+    starts = []
+    if toc:
+        top = [t for t in toc if t[0] == 1] or toc
+        for _, title, page in top:
+            starts.append((title.strip(), max(page - 1, 0)))
+    else:
+        pattern = re.compile(
+            r"^\s*(unit|chapter|lesson|பாடம்|இயல்)\s*[-:]?\s*\d+",
+            re.IGNORECASE,
+        )
+        for i in range(n):
+            lines = doc[i].get_text().strip().splitlines()[:4]
+            for ln in lines:
+                if pattern.match(ln):
+                    starts.append((ln.strip()[:60], i))
+                    break
+    units = []
+    for idx, (title, p) in enumerate(starts):
+        end = starts[idx + 1][1] - 1 if idx + 1 < len(starts) else n - 1
+        if end >= p:
+            units.append((title, p, end))
+    return units
+
+
+def unit_text(doc, start, end):
+    parts = [doc[i].get_text() for i in range(start, end + 1)]
+    return "\n".join(parts)[:MAX_CHARS_PER_UNIT]
+
+
+def download_pdf(url: str) -> bytes:
+    r = requests.get(url, timeout=60, allow_redirects=True)
+    r.raise_for_status()
+    if not r.content.startswith(b"%PDF"):
+        raise ValueError("இந்த லிங்க் PDF கோப்பைத் தரவில்லை")
+    return r.content
+
+
+def drive_direct(url: str) -> str:
+    """Google Drive share link-ஐ நேரடி டவுன்லோட் லிங்காக மாற்றும்."""
+    m = re.search(r"/d/([a-zA-Z0-9_-]+)", url)
+    if "drive.google.com" in url and m:
+        return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+    return url
+
+
+# ---------------- QR reading ----------------
+def read_qr(image_bytes: bytes) -> str:
+    arr = np.frombuffer(image_bytes, np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    data, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+    return data or ""
+
+
+# ---------------- AI question generation ----------------
+def generate_questions(book_key: str, unit_name: str, text: str):
+    with db() as c:
+        row = c.execute(
+            "SELECT data FROM cache WHERE book_key=? AND unit=?",
+            (book_key, unit_name),
+        ).fetchone()
+    if row:
+        return json.loads(row["data"])
+
+    client = Anthropic(api_key=st.secrets["ANTHROPIC_API_KEY"])
+    prompt = (
+        f"Below is the text of '{unit_name}' from a textbook.\n"
+        f"Write {QUESTIONS_PER_UNIT * 2} multiple choice questions that test "
+        "understanding of this text only. Each has exactly 4 options and one "
+        "correct answer. Reply with JSON only, a list of objects with keys: "
+        "q, options (list of 4 strings), answer (the exact text of the "
+        "correct option). Write in the same language as the text.\n\n"
+        f"TEXT:\n{text}"
+    )
+    msg = client.messages.create(
+        model=MODEL,
+        max_tokens=8000,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    raw = msg.content[0].text.strip()
+    raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
+    questions = json.loads(raw)
+    with db() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO cache VALUES (?,?,?)",
+            (book_key, unit_name, json.dumps(questions, ensure_ascii=False)),
+        )
+    return questions
+
+
+# ---------------- Login ----------------
+if "student" not in ss:
+    st.title("📝 Book Quiz")
+    name = st.text_input("உங்கள் பெயர் / Roll No")
+    if st.button("Login", type="primary") and name.strip():
+        ss.student = name.strip()
+        st.rerun()
+    st.stop()
+
+st.title("📝 Book Quiz")
+st.caption(f"Student: {ss.student}")
+tab_quiz, tab_hist = st.tabs(["Quiz", "History"])
+
+# ---------------- Quiz tab ----------------
+with tab_quiz:
+    # படி 1: புத்தகம் எடுக்குதல்
+    if "pdf_bytes" not in ss:
+        st.subheader("புத்தகத்தைச் சேர்க்கவும்")
+        mode = st.radio("வழி", ["Scan QR", "Upload PDF"], horizontal=True)
+
+        if mode == "Scan QR":
+            shot = st.camera_input("QR கோடை கேமராவில் காட்டி படம் எடுக்கவும்")
+            manual = st.text_input("அல்லது புத்தக லிங்க்ஐ ஒட்டவும்")
+            url = ""
+            if shot:
+                url = read_qr(shot.getvalue())
+                if url:
+                    st.success("QR படிக்கப்பட்டது: " + url)
+                else:
+                    st.error("QR படிக்க முடியவில்லை. மீண்டும் முயற்சிக்கவும்.")
+            url = url or manual
+            if url and st.button("Load book", type="primary"):
+                try:
+                    with st.spinner("புத்தகம் டவுன்லோட் ஆகிறது..."):
+                        data = download_pdf(drive_direct(url))
+                    ss.pdf_bytes = data
+                    ss.book_key = book_key_from(url, data)
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"டவுன்லோட் செய்ய முடியவில்லை: {e}")
+        else:
+            up = st.file_uploader("PDF கோப்பை ஏற்றவும்", type=["pdf"])
+            if up and st.button("Load book", type="primary"):
+                data = up.getvalue()
+                ss.pdf_bytes = data
+                ss.book_key = book_key_from(up.name, data)
+                st.rerun()
+        st.stop()
+
+    doc = open_pdf(ss.pdf_bytes)
+    units = find_units(doc)
+
+    if not units:
+        st.error("யூனிட்களைக் கண்டுபிடிக்க முடியவில்லை.")
+        if st.button("வேறு புத்தகம்"):
+            for k in ["pdf_bytes", "book_key"]:
+                ss.pop(k, None)
+            st.rerun()
+        st.stop()
+
+    unit_map = {u[0]: u for u in units}
+
+    # படி 2: யூனிட் தேர்வு
+    if "quiz" not in ss:
+        st.subheader("நீங்கள் படித்த யூனிட்களைத் தேர்ந்தெடுக்கவும்")
+        chosen = st.multiselect("Units", list(unit_map.keys()))
+        c1, c2 = st.columns(2)
+        if c1.button("Start Quiz", type="primary", disabled=not chosen):
+            quiz = []
+            try:
+                with st.spinner("கேள்விகள் தயாராகிறது..."):
+                    for name in chosen:
+                        _, s, e = unit_map[name]
+                        text = unit_text(doc, s, e)
+                        qs = generate_questions(ss.book_key, name, text)
+                        for q in random.sample(qs, min(QUESTIONS_PER_UNIT, len(qs))):
+                            opts = q["options"][:]
+                            random.shuffle(opts)
+                            quiz.append(
+                                {"unit": name, "q": q["q"],
+                                 "options": opts, "answer": q["answer"]}
+                            )
+                random.shuffle(quiz)
+                ss.quiz = quiz
+                ss.units = chosen
+                ss.submitted = False
+                st.rerun()
+            except Exception as e:
+                st.error(f"கேள்விகளை உருவாக்க முடியவில்லை: {e}")
+        if c2.button("வேறு புத்தகம்"):
+            for k in ["pdf_bytes", "book_key"]:
+                ss.pop(k, None)
+            st.rerun()
+
+    # படி 3: கேள்விகள்
+    elif not ss.submitted:
+        st.subheader("Choose the best answer")
+        with st.form("quiz_form"):
+            for i, item in enumerate(ss.quiz):
+                st.markdown(f"**{i + 1}. {item['q']}**")
+                st.radio("Answer", item["options"], index=None,
+                         key=f"ans_{i}", label_visibility="collapsed")
+                st.divider()
+            done = st.form_submit_button("Submit", type="primary")
+        if done:
+            correct = sum(1 for i, it in enumerate(ss.quiz)
+                          if ss.get(f"ans_{i}") == it["answer"])
+            total = len(ss.quiz)
+            with db() as c:
+                c.execute(
+                    "INSERT INTO history (student, book_key, units, correct, "
+                    "wrong, total, taken_at) VALUES (?,?,?,?,?,?,?)",
+                    (ss.student, ss.book_key, ", ".join(ss.units),
+                     correct, total - correct, total,
+                     datetime.now().strftime("%Y-%m-%d %H:%M")),
+                )
+            ss.submitted = True
+            st.rerun()
+
+    # படி 4: முடிவு
+    else:
+        quiz = ss.quiz
+        correct = sum(1 for i, it in enumerate(quiz)
+                      if ss.get(f"ans_{i}") == it["answer"])
+        total = len(quiz)
+        st.success(f"சரி: {correct}  |  தவறு: {total - correct}  |  மொத்தம்: {total}")
+        with st.expander("பதில்களைப் பார்க்க"):
+            for i, it in enumerate(quiz):
+                mine = ss.get(f"ans_{i}")
+                icon = "✅" if mine == it["answer"] else "❌"
+                st.write(f"{icon} {i + 1}. {it['q']}  \n"
+                         f"உங்கள் பதில்: {mine or '-'} | சரியான பதில்: {it['answer']}")
+        if st.button("புதிய குவிஸ்"):
+            for k in ["quiz", "units", "submitted"]:
+                ss.pop(k, None)
+            for k in [k for k in ss.keys() if str(k).startswith("ans_")]:
+                del ss[k]
+            st.rerun()
+
+# ---------------- History tab ----------------
+with tab_hist:
+    with db() as c:
+        rows = c.execute(
+            "SELECT taken_at, book_key, units, correct, wrong, total "
+            "FROM history WHERE student=? ORDER BY id DESC",
+            (ss.student,),
+        ).fetchall()
+    if rows:
+        df = pd.DataFrame(
+            [tuple(r) for r in rows],
+            columns=["Date", "Book", "Units", "Correct", "Wrong", "Total"],
+        )
+        st.dataframe(df, use_container_width=True, hide_index=True)
+    else:
+        st.write("இன்னும் எந்த குவிஸும் எடுக்கவில்லை.")
