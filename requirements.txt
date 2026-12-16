@@ -1,0 +1,7 @@
+streamlit
+pandas
+pymupdf
+requests
+opencv-python-headless
+numpy
+anthropic
