@@ -18,7 +18,7 @@ from google.genai import types
 DB_FILE = "quiz.db"
 QUESTIONS_PER_UNIT = 10
 GENERATE_PER_UNIT = 12   # ஒருமுறை உருவாக்கும் கேள்விகள்
-MODEL = "gemini-2.5-flash"
+MODEL = "gemini-3.5-flash"
 MAX_CHARS_PER_UNIT = 40000
 
 st.set_page_config(page_title="Book Quiz", page_icon="📝", layout="wide")
