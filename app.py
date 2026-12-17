@@ -16,8 +16,8 @@ from google import genai
 from google.genai import types
 
 DB_FILE = "quiz.db"
-QUESTIONS_PER_UNIT = 10
-GENERATE_PER_UNIT = 12   # ஒருமுறை உருவாக்கும் கேள்விகள்
+QUESTIONS_PER_UNIT = 15
+GENERATE_PER_UNIT = 30 # ஒருமுறை உருவாக்கும் கேள்விகள்
 MODEL = "gemini-3.5-flash"
 MAX_CHARS_PER_UNIT = 40000
 
