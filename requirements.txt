@@ -4,4 +4,4 @@ pymupdf
 requests
 opencv-python-headless
 numpy
-anthropic
+google-genai
