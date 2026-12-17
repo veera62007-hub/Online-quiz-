@@ -1,7 +1,9 @@
+import hashlib
 import json
 import random
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import cv2
@@ -10,14 +12,16 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from anthropic import Anthropic
+from google import genai
+from google.genai import types
 
 DB_FILE = "quiz.db"
 QUESTIONS_PER_UNIT = 10
-MODEL = "claude-sonnet-4-5"
-MAX_CHARS_PER_UNIT = 60000
+GENERATE_PER_UNIT = 12   # ஒருமுறை உருவாக்கும் கேள்விகள்
+MODEL = "gemini-2.5-flash"
+MAX_CHARS_PER_UNIT = 40000
 
-st.set_page_config(page_title="Book Quiz", page_icon="📝")
+st.set_page_config(page_title="Book Quiz", page_icon="📝", layout="wide")
 ss = st.session_state
 
 
@@ -54,8 +58,7 @@ init_db()
 
 
 # ---------------- PDF helpers ----------------
-def book_key_from(source_name: str, pdf_bytes: bytes) -> str:
-    import hashlib
+def book_key_from(pdf_bytes: bytes) -> str:
     return hashlib.md5(pdf_bytes[:200000]).hexdigest()[:12]
 
 
@@ -63,12 +66,9 @@ def open_pdf(pdf_bytes: bytes):
     return fitz.open(stream=pdf_bytes, filetype="pdf")
 
 
-def find_units(doc):
-    """Table of contents-இல் இருந்து யூனிட்களைக் கண்டுபிடிக்கும்.
-    புத்தகத்தில் bookmarks இருந்தால் அதை பயன்படுத்தும்.
-    இல்லையெனில் 'Unit 1', 'Chapter 2' போன்ற தலைப்புகளைத் தேடும்.
-    முடிவு: [(பெயர், தொடக்க பக்கம், முடிவு பக்கம்), ...]
-    """
+@st.cache_data(show_spinner=False)
+def find_units(pdf_bytes: bytes):
+    doc = open_pdf(pdf_bytes)
     n = doc.page_count
     toc = doc.get_toc()
     starts = []
@@ -95,7 +95,8 @@ def find_units(doc):
     return units
 
 
-def unit_text(doc, start, end):
+def unit_text(pdf_bytes: bytes, start: int, end: int) -> str:
+    doc = open_pdf(pdf_bytes)
     parts = [doc[i].get_text() for i in range(start, end + 1)]
     return "\n".join(parts)[:MAX_CHARS_PER_UNIT]
 
@@ -109,14 +110,12 @@ def download_pdf(url: str) -> bytes:
 
 
 def drive_direct(url: str) -> str:
-    """Google Drive share link-ஐ நேரடி டவுன்லோட் லிங்காக மாற்றும்."""
     m = re.search(r"/d/([a-zA-Z0-9_-]+)", url)
     if "drive.google.com" in url and m:
         return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
     return url
 
 
-# ---------------- QR reading ----------------
 def read_qr(image_bytes: bytes) -> str:
     arr = np.frombuffer(image_bytes, np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -124,40 +123,70 @@ def read_qr(image_bytes: bytes) -> str:
     return data or ""
 
 
-# ---------------- AI question generation ----------------
-def generate_questions(book_key: str, unit_name: str, text: str):
+# ---------------- AI question generation (Gemini) ----------------
+def cached_questions(book_key: str, unit_name: str):
     with db() as c:
         row = c.execute(
             "SELECT data FROM cache WHERE book_key=? AND unit=?",
             (book_key, unit_name),
         ).fetchone()
-    if row:
-        return json.loads(row["data"])
+    return json.loads(row["data"]) if row else None
 
-    client = Anthropic(api_key=st.secrets["ANTHROPIC_API_KEY"])
+
+def generate_questions(api_key: str, book_key: str, unit_name: str, text: str):
+    """இந்த செயல்பாடு துணை thread-இல் ஓடும், அதனால் st.secrets-ஐ இங்கே வாசிக்காதே."""
+    hit = cached_questions(book_key, unit_name)
+    if hit:
+        return hit
+
+    client = genai.Client(api_key=api_key)
     prompt = (
         f"Below is the text of '{unit_name}' from a textbook.\n"
-        f"Write {QUESTIONS_PER_UNIT * 2} multiple choice questions that test "
+        f"Write {GENERATE_PER_UNIT} multiple choice questions that test "
         "understanding of this text only. Each has exactly 4 options and one "
-        "correct answer. Reply with JSON only, a list of objects with keys: "
-        "q, options (list of 4 strings), answer (the exact text of the "
-        "correct option). Write in the same language as the text.\n\n"
+        "correct answer. The correct answer must be clearly supported by the "
+        "text. Return a JSON list of objects with keys: q, options (list of 4 "
+        "strings), answer (the exact text of the correct option). Write in "
+        "the same language as the text.\n\n"
         f"TEXT:\n{text}"
     )
-    msg = client.messages.create(
+    resp = client.models.generate_content(
         model=MODEL,
-        max_tokens=8000,
-        messages=[{"role": "user", "content": prompt}],
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.4,
+        ),
     )
-    raw = msg.content[0].text.strip()
+    raw = resp.text.strip()
     raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
     questions = json.loads(raw)
+    questions = [
+        q for q in questions
+        if isinstance(q.get("options"), list)
+        and len(q["options"]) == 4
+        and q.get("answer") in q["options"]
+    ]
     with db() as c:
         c.execute(
             "INSERT OR REPLACE INTO cache VALUES (?,?,?)",
             (book_key, unit_name, json.dumps(questions, ensure_ascii=False)),
         )
     return questions
+
+
+def generate_all(api_key, book_key, pdf_bytes, chosen, unit_map):
+    """தேர்ந்தெடுத்த எல்லா யூனிட்களுக்கும் ஒரே நேரத்தில் (parallel) கேட்கும்."""
+    jobs = []
+    for name in chosen:
+        _, s, e = unit_map[name]
+        jobs.append((name, unit_text(pdf_bytes, s, e)))
+    with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+        futures = {
+            name: ex.submit(generate_questions, api_key, book_key, name, text)
+            for name, text in jobs
+        }
+        return {name: f.result() for name, f in futures.items()}
 
 
 # ---------------- Login ----------------
@@ -175,7 +204,7 @@ tab_quiz, tab_hist = st.tabs(["Quiz", "History"])
 
 # ---------------- Quiz tab ----------------
 with tab_quiz:
-    # படி 1: புத்தகம் எடுக்குதல்
+    # படி 1: புத்தகம்
     if "pdf_bytes" not in ss:
         st.subheader("புத்தகத்தைச் சேர்க்கவும்")
         mode = st.radio("வழி", ["Scan QR", "Upload PDF"], horizontal=True)
@@ -196,7 +225,7 @@ with tab_quiz:
                     with st.spinner("புத்தகம் டவுன்லோட் ஆகிறது..."):
                         data = download_pdf(drive_direct(url))
                     ss.pdf_bytes = data
-                    ss.book_key = book_key_from(url, data)
+                    ss.book_key = book_key_from(data)
                     st.rerun()
                 except Exception as e:
                     st.error(f"டவுன்லோட் செய்ய முடியவில்லை: {e}")
@@ -205,12 +234,11 @@ with tab_quiz:
             if up and st.button("Load book", type="primary"):
                 data = up.getvalue()
                 ss.pdf_bytes = data
-                ss.book_key = book_key_from(up.name, data)
+                ss.book_key = book_key_from(data)
                 st.rerun()
         st.stop()
 
-    doc = open_pdf(ss.pdf_bytes)
-    units = find_units(doc)
+    units = find_units(ss.pdf_bytes)
 
     if not units:
         st.error("யூனிட்களைக் கண்டுபிடிக்க முடியவில்லை.")
@@ -228,20 +256,22 @@ with tab_quiz:
         chosen = st.multiselect("Units", list(unit_map.keys()))
         c1, c2 = st.columns(2)
         if c1.button("Start Quiz", type="primary", disabled=not chosen):
-            quiz = []
             try:
-                with st.spinner("கேள்விகள் தயாராகிறது..."):
-                    for name in chosen:
-                        _, s, e = unit_map[name]
-                        text = unit_text(doc, s, e)
-                        qs = generate_questions(ss.book_key, name, text)
-                        for q in random.sample(qs, min(QUESTIONS_PER_UNIT, len(qs))):
-                            opts = q["options"][:]
-                            random.shuffle(opts)
-                            quiz.append(
-                                {"unit": name, "q": q["q"],
-                                 "options": opts, "answer": q["answer"]}
-                            )
+                api_key = st.secrets["GEMINI_API_KEY"]  # main thread-இல் வாசிக்கிறோம்
+                with st.spinner("கேள்விகள் தயாராகிறது... (முதல் முறை கொஞ்சம் நேரம் ஆகும்)"):
+                    results = generate_all(
+                        api_key, ss.book_key, ss.pdf_bytes, chosen, unit_map
+                    )
+                quiz = []
+                for name in chosen:
+                    qs = results[name]
+                    for q in random.sample(qs, min(QUESTIONS_PER_UNIT, len(qs))):
+                        opts = q["options"][:]
+                        random.shuffle(opts)
+                        quiz.append(
+                            {"unit": name, "q": q["q"],
+                             "options": opts, "answer": q["answer"]}
+                        )
                 random.shuffle(quiz)
                 ss.quiz = quiz
                 ss.units = chosen
@@ -279,19 +309,36 @@ with tab_quiz:
             ss.submitted = True
             st.rerun()
 
-    # படி 4: முடிவு
+    # படி 4: முடிவு - தவறான பதில்கள் பக்கத்தில்
     else:
         quiz = ss.quiz
-        correct = sum(1 for i, it in enumerate(quiz)
-                      if ss.get(f"ans_{i}") == it["answer"])
         total = len(quiz)
-        st.success(f"சரி: {correct}  |  தவறு: {total - correct}  |  மொத்தம்: {total}")
-        with st.expander("பதில்களைப் பார்க்க"):
-            for i, it in enumerate(quiz):
-                mine = ss.get(f"ans_{i}")
-                icon = "✅" if mine == it["answer"] else "❌"
-                st.write(f"{icon} {i + 1}. {it['q']}  \n"
-                         f"உங்கள் பதில்: {mine or '-'} | சரியான பதில்: {it['answer']}")
+        wrong_items = []
+        for i, it in enumerate(quiz):
+            mine = ss.get(f"ans_{i}")
+            if mine != it["answer"]:
+                wrong_items.append((i + 1, it, mine))
+        correct = total - len(wrong_items)
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("சரி ✅", correct)
+        m2.metric("தவறு ❌", len(wrong_items))
+        m3.metric("மொத்தம்", total)
+
+        if not wrong_items:
+            st.balloons()
+            st.success("எல்லா பதிலும் சரி! 🎉")
+        else:
+            st.subheader("தவறான கேள்விகள்")
+            for num, it, mine in wrong_items:
+                left, right = st.columns([3, 2])
+                with left:
+                    st.markdown(f"**{num}. {it['q']}**")
+                    st.markdown(f"❌ உங்கள் பதில்: {mine or 'பதில் இல்லை'}")
+                with right:
+                    st.success(f"✅ சரியான பதில்: {it['answer']}")
+                st.divider()
+
         if st.button("புதிய குவிஸ்"):
             for k in ["quiz", "units", "submitted"]:
                 ss.pop(k, None)
